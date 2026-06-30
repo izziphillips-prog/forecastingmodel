@@ -1,0 +1,417 @@
+# =====================================================================
+# STEP 1: SETUP
+# =====================================================================
+import os
+import logging
+import warnings
+import importlib
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+import optuna
+
+np.NaN = np.nan
+
+os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+warnings.filterwarnings("ignore")
+
+logging.getLogger("pystan").setLevel(logging.CRITICAL)
+logging.getLogger("lightgbm").setLevel(logging.CRITICAL)
+logging.getLogger("neuralprophet").setLevel(logging.CRITICAL)
+logging.getLogger().setLevel(logging.CRITICAL)
+
+if hasattr(torch, "serialization"):
+    importlib.reload(torch.serialization)
+    torch.load = torch.serialization.load
+
+from neuralprophet import NeuralProphet, set_log_level, set_random_seed
+
+set_log_level("ERROR")
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+
+def calculate_mape(actual, predicted, min_actual=5):
+    actual = np.array(actual)
+    predicted = np.array(predicted)
+
+    mask = actual > min_actual
+
+    if mask.sum() == 0:
+        return np.nan
+
+    return np.mean(
+        np.abs((actual[mask] - predicted[mask]) / actual[mask])
+    ) * 100
+
+
+# =====================================================================
+# STEP 2: DATA INGESTION ENGINE
+# =====================================================================
+def prepare_timeline_data(
+    trends_path,
+    target_col,
+    regressor_path=None,
+    regressor_col="tiktok_hashtags"
+):
+    skip_count = 0
+    header_found = False
+
+    with open(trends_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            clean_line = line.strip().lower()
+            parts = [p.strip() for p in clean_line.split(",")]
+
+            if len(parts) >= 2:
+                if (
+                    any("week of" in p or "normalized" in p or "search volume" in p for p in parts)
+                    or parts[0] in ["week", "month", "date", "day"]
+                    or parts[0].startswith("time (")
+                ):
+                    header_found = True
+                    break
+
+            skip_count += 1
+
+    df_raw = pd.read_csv(
+        trends_path,
+        skiprows=skip_count if header_found else 2
+    )
+
+    if target_col not in df_raw.columns:
+        target_col = df_raw.columns[1]
+
+    df_trends = pd.DataFrame({
+        "ds": pd.to_datetime(df_raw.iloc[:, 0], errors="coerce"),
+        "y": pd.to_numeric(df_raw[target_col], errors="coerce")
+    })
+
+    df_trends = (
+        df_trends
+        .dropna(subset=["ds", "y"])
+        .sort_values("ds")
+        .reset_index(drop=True)
+    )
+
+    df_trends["ds"] = df_trends["ds"].dt.tz_localize(None)
+    df_trends["ds"] = df_trends["ds"].dt.to_period("W-SAT").dt.start_time
+
+    if regressor_path is not None:
+        reg_raw = pd.read_csv(regressor_path)
+
+        if regressor_col in reg_raw.columns:
+            value_col = regressor_col
+        else:
+            value_col = reg_raw.columns[1]
+
+        df_regressor = pd.DataFrame({
+            "ds": pd.to_datetime(reg_raw.iloc[:, 0], errors="coerce"),
+            regressor_col: pd.to_numeric(reg_raw[value_col], errors="coerce")
+        })
+
+        df_regressor = (
+            df_regressor
+            .dropna(subset=["ds"])
+            .sort_values("ds")
+            .reset_index(drop=True)
+        )
+
+        df_regressor["ds"] = df_regressor["ds"].dt.tz_localize(None)
+        df_regressor["ds"] = df_regressor["ds"].dt.to_period("W-SAT").dt.start_time
+
+        df_trends = df_trends.merge(df_regressor, on="ds", how="left")
+
+        df_trends[regressor_col] = (
+            df_trends[regressor_col]
+            .ffill()
+            .fillna(0)
+        )
+
+        print(f"TikTok regressor added: {regressor_col}")
+
+    print(f"Dataset ready. Total clean timeline rows: {len(df_trends)}")
+
+    return df_trends, target_col
+
+
+# =====================================================================
+# STEP 3: AUTOMATED TRAINING & VISUALISATION ENGINE
+# =====================================================================
+def run_dynamic_timeline_forecast(
+    trends_path,
+    target_col,
+    country="UK",
+    cap=100.0,
+    floor=0.0,
+    regressor_path=None,
+    regressor_col="tiktok_hashtags",
+    lag_weeks=None,
+    winning_horizon=52
+):
+    df, active_target_column = prepare_timeline_data(
+        trends_path=trends_path,
+        target_col=target_col,
+        regressor_path=regressor_path,
+        regressor_col=regressor_col
+    )
+
+    if regressor_path is not None and lag_weeks is not None:
+        lagged_regressor_col = f"{regressor_col}_lag_{lag_weeks}"
+
+        df[lagged_regressor_col] = df[regressor_col].shift(lag_weeks)
+
+        df = (
+            df
+            .dropna(subset=[lagged_regressor_col])
+            .reset_index(drop=True)
+        )
+
+        regressor_col = lagged_regressor_col
+
+        print(f"TikTok regressor lagged by {lag_weeks} weeks: {regressor_col}")
+
+        if regressor_path is not None:
+         df = df[["ds", "y", regressor_col]].copy()
+    else:
+         df = df[["ds", "y"]].copy()
+
+    def objective(trial):
+        set_random_seed(42)
+
+        df_train = df.iloc[:-winning_horizon].copy().reset_index(drop=True)
+        df_val = df.iloc[-winning_horizon:].copy().reset_index(drop=True)
+
+        params = {
+            "n_changepoints": trial.suggest_int("n_changepoints", 2, 12),
+            "changepoints_range": trial.suggest_float("changepoints_range", 0.75, 0.90),
+            "trend_reg": trial.suggest_float("trend_reg", 0.0, 5.0),
+            "yearly_seasonality": trial.suggest_int("yearly_seasonality", 4, 10),
+            "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.05, log=True)
+        }
+
+        model = NeuralProphet(
+            n_changepoints=params["n_changepoints"],
+            changepoints_range=params["changepoints_range"],
+            trend_reg=params["trend_reg"],
+            yearly_seasonality=params["yearly_seasonality"],
+            weekly_seasonality=False,
+            daily_seasonality=False
+        )
+
+        model.add_country_holidays(country_name=country)
+
+        if regressor_path is not None:
+            model.add_future_regressor(regressor_col)
+
+        model.fit(
+            df_train,
+            validation_df=df_val,
+            freq="W-SUN",
+            learning_rate=params["learning_rate"]
+        )
+
+        val_predictions = model.predict(df_val)
+        val_yhat_clipped = np.clip(val_predictions["yhat1"], floor, cap)
+
+        return calculate_mape(val_predictions["y"], val_yhat_clipped)
+
+    print(
+        f"Optuna is evaluating 16 models on '{active_target_column}' "
+        f"over a {winning_horizon}-week validation horizon..."
+    )
+
+    study = optuna.create_study(direction="minimize")
+    study.optimize(objective, n_trials=16)
+
+    best = study.best_params
+
+    optimized_model = NeuralProphet(
+        n_changepoints=best["n_changepoints"],
+        changepoints_range=best["changepoints_range"],
+        trend_reg=best["trend_reg"],
+        yearly_seasonality=best["yearly_seasonality"],
+        weekly_seasonality=False,
+        daily_seasonality=False
+    )
+
+    optimized_model.add_country_holidays(country_name=country)
+
+    if regressor_path is not None:
+        optimized_model.add_future_regressor(regressor_col)
+
+    optimized_model.fit(
+        df,
+        freq="W-SUN",
+        learning_rate=best["learning_rate"]
+    )
+
+    historical_predictions = optimized_model.predict(df)
+    historical_predictions["yhat1"] = np.clip(
+        historical_predictions["yhat1"],
+        floor,
+        cap
+    )
+
+    final_mape = calculate_mape(
+        historical_predictions["y"],
+        historical_predictions["yhat1"]
+    )
+
+    lookback = 52 if len(historical_predictions) >= 52 else len(historical_predictions)
+    trend_past = historical_predictions["trend"].iloc[-lookback]
+    trend_present = historical_predictions["trend"].iloc[-1]
+    trend_delta_pct = ((trend_present - trend_past) / (trend_past + 1e-5)) * 100
+
+    if trend_delta_pct > 5.0:
+        trend_status = "GROWING"
+        status_color = "#2ecc71"
+    elif trend_delta_pct < -5.0:
+        trend_status = "DECLINING"
+        status_color = "#e74c3c"
+    else:
+        trend_status = "FLAT / STABLE"
+        status_color = "#f39c12"
+
+    print("\n=============================================")
+    print(f"Best validation accuracy clean MAPE: {study.best_value:.2f}%")
+    print(f"Forecast horizon:                    {winning_horizon} weeks")
+    print(f"Constraint enforcement:              Cap={cap}, Floor={floor}")
+    print(f"Trailing 12M trend trajectory:        {trend_delta_pct:+.1f}%")
+    print(f"Market term classification:           {trend_status}")
+    print("=============================================\n")
+
+    if regressor_path is not None:
+        last_regressor_value = df[regressor_col].dropna().iloc[-1]
+
+        future_regressors = pd.DataFrame({
+            "ds": pd.date_range(
+                start=df["ds"].max() + pd.Timedelta(weeks=1),
+                periods=winning_horizon,
+                freq="W-SUN"
+            ),
+            regressor_col: last_regressor_value
+        })
+
+        df_future = optimized_model.make_future_dataframe(
+            df,
+            regressors_df=future_regressors,
+            n_historic_predictions=True,
+            periods=winning_horizon
+        )
+    else:
+        df_future = optimized_model.make_future_dataframe(
+            df,
+            n_historic_predictions=True,
+            periods=winning_horizon
+        )
+
+    forecast = optimized_model.predict(df_future)
+    forecast["yhat1"] = np.clip(forecast["yhat1"], floor, cap)
+
+    plot_df = forecast.set_index("ds")
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 11))
+
+    ax1.plot(
+        plot_df.index,
+        plot_df["y"],
+        "k.",
+        alpha=0.5,
+        label="Actual Data Points"
+    )
+
+    lag_label = (
+        f"TikTok lagged {lag_weeks} weeks"
+        if lag_weeks is not None
+        else "TikTok same-week"
+        if regressor_path is not None
+        else "No TikTok regressor"
+    )
+
+    ax1.plot(
+        plot_df.index,
+        plot_df["yhat1"],
+        "b-",
+        linewidth=2,
+        label=f"Forecast Line: {lag_label} (clean MAPE: {final_mape:.1f}%)"
+    )
+
+    cutoff = df["ds"].max()
+
+    ax1.axvline(
+        x=cutoff,
+        color="red",
+        linestyle="--",
+        linewidth=1.5,
+        label="Forecast Boundary Line"
+    )
+
+    ax1.axvspan(
+        cutoff,
+        plot_df.index.max(),
+        color="blue",
+        alpha=0.03,
+        label=f"Future Prediction Window ({winning_horizon} Wks)"
+    )
+
+    ax1.set_title(
+        f"Forecast Profile: {active_target_column}\n"
+        f"Regressor: {lag_label} | Macro Classification: {trend_status} "
+        f"({trend_delta_pct:+.1f}% T12M Shift)",
+        fontsize=14,
+        fontweight="bold",
+        color=status_color
+    )
+
+    ax1.set_ylabel("Search Interest Scale")
+    ax1.set_ylim(
+        floor - 5 if floor is not None else None,
+        cap + 5 if cap is not None else None
+    )
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper left")
+
+    holiday_impact_col = [
+        col for col in plot_df.columns
+        if col.startswith("event_")
+    ]
+
+    if holiday_impact_col:
+        clean_holiday_profile = plot_df[[holiday_impact_col[0]]].dropna()
+
+        ax2.plot(
+            clean_holiday_profile.index,
+            clean_holiday_profile.iloc[:, 0],
+            "m-",
+            linewidth=1.5,
+            label="Holiday Shocks"
+        )
+
+        ax2.set_title(
+            f"Isolated Impact Score: Historical Calendar Events ({country} Holidays)"
+        )
+    else:
+        clean_trend_profile = plot_df["trend"].dropna()
+
+        ax2.plot(
+            clean_trend_profile.index,
+            clean_trend_profile,
+            "r-",
+            linewidth=1.5,
+            label="Macro Trend Line"
+        )
+
+        ax2.set_title(
+            "Isolated Impact Score: Clean Underlying Macro Growth Trend"
+        )
+
+    ax2.set_ylabel("Effect Value")
+    ax2.set_xlabel("Timeline")
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="upper left")
+
+    plt.tight_layout()
+    plt.show()
+
+    return forecast, optimized_model, study
